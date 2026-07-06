@@ -257,7 +257,13 @@
           <td><span class="type-badge type-{{ t.type | lower }}">{{ t.type }}</span></td>
           <td class="r mono">{{ t.qty | num(4) }}</td>
           <td class="r mono">${{ '%.4f' % t.price }}</td>
-          <td class="mono">{{ t.currency }}</td>
+          <td class="mono">
+            {% set other = 'CAD' if t.currency == 'USD' else 'USD' %}
+            <form method="POST" action="{{ url_for('toggle_transaction_currency', id=t.id) }}" style="display:inline">
+              <button type="submit" class="ccy-toggle" title="Switch to {{ other }}"
+                      onclick="return confirm('Switch #{{ t.id }} {{ t.ticker }} from {{ t.currency }} to {{ other }}?')">{{ t.currency }}</button>
+            </form>
+          </td>
           <td class="r mono">{{ t.amount_cad | cad }}</td>
           <td class="r mono text-dim">{% if t.fees_cad %}{{ t.fees_cad | cad }}{% else %}—{% endif %}</td>
           <td class="r mono {{ t.net_cad | gl_class }}">{{ t.net_cad | signed_cad }}</td>

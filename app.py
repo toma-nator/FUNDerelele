@@ -602,6 +602,28 @@ def delete_transaction(id):
     return redirect(url_for(next_page))
 
 
+@app.route('/transactions/<int:id>/toggle-currency', methods=['POST'])
+def toggle_transaction_currency(id):
+    """Flip a transaction between CAD and USD. amount_cad is the CAD book value /
+    cash figure and stays the source of truth (holdings value from it, and market
+    value now applies FX because the currency flag drives it); we only re-derive the
+    native amount + per-share price at live FX so the row stays internally consistent
+    (per-currency cash reconstructs native dollars from amount_cad / amount_native)."""
+    txn = Transaction.query.get_or_404(id)
+    from price_service import get_fx_rate
+    fx = get_fx_rate() or 1.0
+    new_ccy = 'CAD' if (txn.currency or 'CAD').upper() == 'USD' else 'USD'
+    txn.currency = new_ccy
+    if txn.amount_cad:
+        txn.amount_native = round(txn.amount_cad / fx if new_ccy == 'USD' else txn.amount_cad, 2)
+        if txn.qty:
+            txn.price = round(txn.amount_native / txn.qty, 4)
+    db.session.commit()
+    flash(f'#{id} {txn.ticker} set to {new_ccy}.', 'info')
+    next_page = request.args.get('next', 'transactions')
+    return redirect(url_for(next_page))
+
+
 @app.route('/transactions/delete-bulk', methods=['POST'])
 def delete_bulk_transactions():
     ids_raw = request.form.get('ids', '')

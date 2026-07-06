@@ -645,6 +645,19 @@ tr.wl-hit-sell td:first-child { box-shadow: inset 3px 0 0 var(--red); }
 
 .btn-delete:hover { color: var(--red); background: var(--red-bg); }
 
+.ccy-toggle {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: .82rem;
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: color .15s, border-color .15s;
+}
+.ccy-toggle:hover { color: var(--accent); border-color: var(--accent); }
+
 /* ── Forms ── */
 .form-group {
   display: flex;
