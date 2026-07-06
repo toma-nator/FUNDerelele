@@ -39,6 +39,28 @@ def scan_import_folder(folder):
     return summary
 
 
+# Canadian exchange suffixes yfinance uses (.NE = Cboe Canada / CDRs, .TO = TSX,
+# .V = TSXV, .CN = CSE). A Canadian broker's "Currency" column reports the CAD
+# *settlement* currency even for USD trades, so it can't be trusted to flag USD
+# holdings. Instead derive the security's real trading currency from its resolved
+# ticker: a Canadian suffix → CAD; otherwise the currency yfinance reported (cached
+# on the price row); failing that a plain North-American symbol is a US listing → USD.
+_CAD_SUFFIXES = ('.TO', '.V', '.NE', '.CN')
+
+
+def _security_currency(ticker, fallback='CAD'):
+    from models import PriceCache
+    t = (ticker or '').strip().upper()
+    if not t or t == 'CASH':
+        return fallback
+    if any(t.endswith(s) for s in _CAD_SUFFIXES):
+        return 'CAD'
+    cached = PriceCache.query.get(t)
+    if cached and cached.currency:
+        return cached.currency.strip().upper()
+    return 'USD'
+
+
 def _run_import(parse_fn):
     """Run an import, stamping every new transaction with one batch id and
     returning a summary: {batch, imported, skipped, accounts, date_min, date_max}."""
@@ -345,7 +367,7 @@ def _import_td(rows, account_name=None, account_override=None):
                 ticker = (row.get('Symbol', '') or '').strip().upper() or _td_ticker_from_desc(desc)
                 if not ticker or ticker == 'UNKNOWN':
                     continue
-                currency = (row.get('Currency', 'CAD') or 'CAD').strip().upper() or 'CAD'
+                currency = _security_currency(ticker, (row.get('Currency', 'CAD') or 'CAD').strip().upper() or 'CAD')
                 qty_raw = (row.get('Quantity', '') or '0').replace(',', '').strip()
                 qty = abs(float(qty_raw)) if qty_raw else 0.0
                 if action_key == 'cxldiv':
@@ -406,7 +428,7 @@ def _import_td(rows, account_name=None, account_override=None):
         try:
             date_str = (row.get('Trade Date', '') or row.get('Settle Date', '') or '').strip()
             txn_date = _parse_date(date_str, date_fmts)
-            currency = (row.get('Currency', 'CAD') or 'CAD').strip().upper() or 'CAD'
+            currency = _security_currency(ticker, (row.get('Currency', 'CAD') or 'CAD').strip().upper() or 'CAD')
 
             if txn_type == 'Split':
                 # Preserve sign: CXLSPL rows have negative qty (reversal of a prior split)
