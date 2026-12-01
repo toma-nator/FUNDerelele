@@ -6,6 +6,7 @@ import io
 import os
 import re
 import csv
+import json
 import shutil
 from datetime import datetime
 from sqlalchemy import event
@@ -82,6 +83,7 @@ def _run_import(parse_fn):
         'batch': batch,
         'imported': res.get('imported', len(txns)),
         'skipped': res.get('skipped', 0),
+        'cancelled': res.get('cancelled', 0),
         'accounts': sorted({t.account for t in txns}),
         'date_min': min(dates) if dates else None,
         'date_max': max(dates) if dates else None,
@@ -218,6 +220,145 @@ def _td_ticker_from_desc(desc):
     return mapping.ticker if mapping else cleaned
 
 
+class _Dedup:
+    """Duplicate check for one import run, counted like a multiset.
+
+    The n-th identical row in a file counts as a duplicate only if the DB already
+    held at least n matching rows *before* this import. So re-importing overlapping
+    activity inserts nothing, while genuinely identical fills on one day (two
+    10-share buys at the same price) both still land. `net_cad`, when given, is
+    matched to the cent; it is TD's own settled Net Amount, the one field that is
+    the same in every export (Price can be blank in one export and filled in the
+    next, so a price-keyed check let the same trade in twice)."""
+
+    def __init__(self):
+        self._before = {}
+        self._seen = {}
+
+    def is_dup(self, net_cad=None, **cols):
+        key = (tuple(sorted((k, str(v)) for k, v in cols.items())),
+               None if net_cad is None else round(net_cad, 2))
+        if key not in self._before:
+            q = Transaction.query.filter_by(**cols)
+            if net_cad is not None:
+                q = q.filter(Transaction.net_cad.between(net_cad - 0.005, net_cad + 0.005))
+            self._before[key] = q.count()
+        self._seen[key] = self._seen.get(key, 0) + 1
+        return self._seen[key] <= self._before[key]
+
+
+# TD trade cancellations. A cancelled trade shows up as the original row plus a
+# reversal row ("<NAME> CANCELLATION OF JUL 06,20 …", action CXL — or BUY/SELL in
+# older exports) with the opposite quantity and Net Amount, usually followed by a
+# re-booked trade at a corrected FX rate. Both the original and its reversal must
+# be dropped; the re-booked row is the real trade.
+_TD_CANCEL_RE = re.compile(r'\s+CANCELLATION OF\s+[A-Z]{3}\s+\d{1,2},\s*\d{2,4}', re.IGNORECASE)
+_TD_REF_RE = re.compile(r'\b([A-Z]{2}-\d{5,})\s*$')
+_TD_CANCELLED_KEY = 'td_cancelled_trades'
+
+
+def _td_num(v):
+    try:
+        return float((v or '').replace(',', '').strip() or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _td_split_cancellations(rows):
+    """Pull trade-cancellation rows out of a TD export, together with the original
+    row each one cancels (same trade date, opposite quantity and Net Amount, same
+    TD order reference). Returns (remaining_rows, cancelled) where `cancelled` lists
+    the cancelled original trades as (trade_date_str, description, signed_qty, net)."""
+    cancels, others = [], []
+    for row in rows:
+        desc = row.get('Description', '') or ''
+        action = (row.get('Action', '') or '').strip().lower()
+        if _TD_CANCEL_RE.search(desc) and _td_num(row.get('Quantity')) != 0:
+            cancels.append(row)
+        elif action == 'cxl' and _td_num(row.get('Quantity')) != 0:
+            cancels.append(row)
+        else:
+            others.append(row)
+
+    cancelled = []
+    for c in cancels:
+        c_desc = c.get('Description', '') or ''
+        c_date = (c.get('Trade Date', '') or c.get('Settle Date', '') or '').strip()
+        c_qty, c_net = _td_num(c.get('Quantity')), _td_num(c.get('Net Amount'))
+        ref = _TD_REF_RE.search(c_desc)
+        ref = ref.group(1) if ref else None
+        for i, o in enumerate(others):
+            o_date = (o.get('Trade Date', '') or o.get('Settle Date', '') or '').strip()
+            if (o_date != c_date
+                    or (o.get('Action', '') or '').strip().lower() not in ('buy', 'sell')
+                    or abs(_td_num(o.get('Quantity')) + c_qty) > 1e-9
+                    or abs(_td_num(o.get('Net Amount')) + c_net) > 0.005):
+                continue
+            o_ref = _TD_REF_RE.search(o.get('Description', '') or '')
+            if ref and o_ref and o_ref.group(1) != ref:
+                continue
+            del others[i]
+            break
+        cancelled.append((c_date, _TD_CANCEL_RE.sub('', c_desc), -c_qty, -c_net))
+    return others, cancelled
+
+
+def _td_exch_same_ticker(row, rows):
+    """True if this negative-qty EXCH row has a positive-qty EXCH partner on the
+    same trade date, for the same number of shares, resolving to the same ticker."""
+    date_of = lambda r: (r.get('Trade Date', '') or r.get('Settle Date', '') or '').strip()
+    qty = _td_num(row.get('Quantity'))
+    ticker = _td_ticker_from_desc(row.get('Description', '') or '')
+    for o in rows:
+        if (o is not row and (o.get('Action', '') or '').strip().lower() == 'exch'
+                and date_of(o) == date_of(row)
+                and abs(_td_num(o.get('Quantity')) + qty) < 1e-9
+                and _td_ticker_from_desc(o.get('Description', '') or '') == ticker):
+            return True
+    return False
+
+
+def _td_cancelled_set():
+    from models import Setting
+    s = Setting.query.get(_TD_CANCELLED_KEY)
+    try:
+        return {tuple(x) for x in json.loads(s.value)} if s and s.value else set()
+    except (TypeError, ValueError):
+        return set()
+
+
+def _td_apply_cancellations(cancelled, account, date_fmts):
+    """Record each cancelled trade (so re-importing an older export that still
+    shows it can't bring it back) and delete it if an earlier import already
+    stored it. Returns (number of stored rows removed, the full cancelled set)."""
+    from models import Setting
+    known = _td_cancelled_set()
+    removed = 0
+    for date_str, desc, qty_signed, net in cancelled:
+        try:
+            txn_date = _parse_date(date_str, date_fmts)
+        except ValueError:
+            continue
+        ticker = _td_ticker_from_desc(desc)
+        if not ticker or ticker == 'UNKNOWN':
+            continue
+        ttype = 'Sell' if qty_signed < 0 else 'Buy'
+        sig = (txn_date.isoformat(), account, ticker, ttype, abs(qty_signed), round(net, 2))
+        known.add(sig)
+        stale = Transaction.query.filter_by(
+            date=txn_date, account=account, ticker=ticker, type=ttype, qty=abs(qty_signed),
+        ).filter(Transaction.net_cad.between(net - 0.005, net + 0.005)).first()
+        if stale:
+            db.session.delete(stale)
+            removed += 1
+    if cancelled:
+        s = Setting.query.get(_TD_CANCELLED_KEY) or Setting(key=_TD_CANCELLED_KEY)
+        s.value = json.dumps(sorted(list(x) for x in known))
+        db.session.add(s)
+        db.session.flush()
+    return removed, known
+
+
 def _import_td(rows, account_name=None, account_override=None):
     """
     TD Direct Investing CSV export.
@@ -227,7 +368,8 @@ def _import_td(rows, account_name=None, account_override=None):
     """
     count = 0
     skipped = 0
-    date_fmts = ['%Y-%m-%d', '%m/%d/%Y', '%d-%b-%Y', '%d-%b-%y']
+    # TD exports have used "06-Jul-26" and "22 Apr 2026" style dates.
+    date_fmts = ['%Y-%m-%d', '%m/%d/%Y', '%d-%b-%Y', '%d-%b-%y', '%d %b %Y', '%d %b %y']
 
     action_map = {
         'buy': 'Buy',
@@ -258,6 +400,12 @@ def _import_td(rows, account_name=None, account_override=None):
     default_account = account_override or account_name or 'TD Direct Investing'
     _ensure_account(default_account)
 
+    # Drop cancelled trades (original + reversal) before anything else, and remove
+    # any copy an earlier, pre-cancellation export already stored.
+    rows, cancelled_trades = _td_split_cancellations(rows)
+    cancelled, cancelled_set = _td_apply_cancellations(cancelled_trades, default_account, date_fmts)
+    dedup = _Dedup()
+
     for row in rows:
         action_raw = row.get('Action', '').strip()
         action_key = action_raw.lower()
@@ -275,10 +423,8 @@ def _import_td(rows, account_name=None, account_override=None):
                 if amount == 0:
                     continue
                 desc = (row.get('Description', '') or '').strip()
-                existing = Transaction.query.filter_by(
-                    date=txn_date, type='Fee', net_cad=-amount
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account, type='Fee',
+                                net_cad=-amount):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -302,10 +448,8 @@ def _import_td(rows, account_name=None, account_override=None):
                 if amount == 0:
                     continue
                 desc = (row.get('Description', '') or '').strip()
-                existing = Transaction.query.filter_by(
-                    date=txn_date, type='Deposit', net_cad=amount
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account, type='Deposit',
+                                net_cad=amount):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -333,10 +477,8 @@ def _import_td(rows, account_name=None, account_override=None):
                 if amount == 0:
                     continue
                 desc = (row.get('Description', '') or '').strip()
-                existing = Transaction.query.filter_by(
-                    date=txn_date, type='ReturnOfCapital', net_cad=amount
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account,
+                                type='ReturnOfCapital', net_cad=amount):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -374,10 +516,8 @@ def _import_td(rows, account_name=None, account_override=None):
                     rtype, amt_cad, ncad = 'Dividend', -amount, -amount
                 else:  # cxlwhtx02 — reverses a withholding tax, cash returns
                     rtype, amt_cad, ncad = 'WithholdingTax', -amount, amount
-                existing = Transaction.query.filter_by(
-                    date=txn_date, ticker=ticker, type=rtype, qty=qty, price=0, net_cad=ncad
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account, ticker=ticker,
+                                type=rtype, qty=qty, net_cad=ncad):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -411,6 +551,12 @@ def _import_td(rows, account_name=None, account_override=None):
             if qty_signed >= 0:
                 continue
             is_inkind = (action_key == 'exch')
+            # An exchange into a temp line that maps back to the SAME ticker (e.g.
+            # "XYZ IN*" → "XYZ TMP", both mapped to XYZ) is a no-op for the position;
+            # the shares leave later via the temp line's DISP. Booking this removal
+            # too would take the shares out twice.
+            if is_inkind and _td_exch_same_ticker(row, rows):
+                continue
             txn_type = 'Sell'
             is_corp_removal = True
 
@@ -436,10 +582,8 @@ def _import_td(rows, account_name=None, account_override=None):
                 qty = float(qty_raw) if qty_raw else 0.0
                 if qty == 0:
                     continue
-                existing = Transaction.query.filter_by(
-                    date=txn_date, ticker=ticker, type='Split', qty=qty, price=0
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account, ticker=ticker,
+                                type='Split', qty=qty):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -457,10 +601,8 @@ def _import_td(rows, account_name=None, account_override=None):
                     continue
                 qty_raw = (row.get('Quantity', '') or '0').replace(',', '').strip()
                 qty = abs(float(qty_raw)) if qty_raw else 0.0
-                existing = Transaction.query.filter_by(
-                    date=txn_date, ticker=ticker, type='Dividend', qty=qty, price=0, net_cad=amount
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account, ticker=ticker,
+                                type='Dividend', qty=qty, net_cad=amount):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -477,10 +619,8 @@ def _import_td(rows, account_name=None, account_override=None):
                     continue
                 qty_raw = (row.get('Quantity', '') or '0').replace(',', '').strip()
                 qty = abs(float(qty_raw)) if qty_raw else 0.0
-                existing = Transaction.query.filter_by(
-                    date=txn_date, ticker=ticker, type='WithholdingTax', qty=qty, price=0, net_cad=-amount
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account, ticker=ticker,
+                                type='WithholdingTax', qty=qty, net_cad=-amount):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -500,10 +640,8 @@ def _import_td(rows, account_name=None, account_override=None):
                 if qty == 0 or amount == 0:
                     continue
                 price = round(amount / qty, 4)
-                existing = Transaction.query.filter_by(
-                    date=txn_date, ticker=ticker, type='Reinvest', qty=qty, price=price
-                ).first()
-                if existing:
+                if dedup.is_dup(date=txn_date, account=default_account, ticker=ticker,
+                                type='Reinvest', qty=qty, net_cad=-amount):
                     skipped += 1
                     continue
                 db.session.add(Transaction(
@@ -539,13 +677,21 @@ def _import_td(rows, account_name=None, account_override=None):
                     amount_cad = (net_amount_cad - fees) if net_amount_cad else amount_native
                     net_cad = -(amount_cad + fees)
                 else:  # Sell
-                    amount_cad = amount_native
+                    # Gross proceeds in CAD (Net Amount is CAD after fees; TD's
+                    # commission is CAD too). Must be CAD, not the native USD value:
+                    # amount_cad / amount_native is read back as the booked FX rate.
+                    amount_cad = (net_amount_cad + fees) if net_amount_cad else amount_native
                     net_cad = net_amount_cad if net_amount_cad else (amount_cad - fees)
 
-                existing = Transaction.query.filter_by(
-                    date=txn_date, ticker=ticker, type=txn_type, qty=qty, price=price
-                ).first()
-                if existing:
+                # Keyed on TD's Net Amount, not Price: Price is blank in some
+                # exports and filled in later ones, so a price-keyed check let the
+                # same trade in twice. A trade the broker cancelled stays out even
+                # when an older export (from before the cancellation) still lists it.
+                sig = (txn_date.isoformat(), default_account, ticker, txn_type, qty,
+                       round(net_cad, 2))
+                if sig in cancelled_set or dedup.is_dup(
+                        date=txn_date, account=default_account, ticker=ticker,
+                        type=txn_type, qty=qty, net_cad=net_cad):
                     skipped += 1
                     continue
 
@@ -561,7 +707,7 @@ def _import_td(rows, account_name=None, account_override=None):
             continue
 
     db.session.commit()
-    return {'imported': count, 'skipped': skipped}
+    return {'imported': count, 'skipped': skipped, 'cancelled': cancelled}
 
 
 # ── PDF importer ───────────────────────────────────────────────────────────────

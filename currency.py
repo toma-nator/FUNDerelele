@@ -51,7 +51,7 @@ def reconcile_account_fx(account):
     goes to 0 and CAD cash returns to the true (historical) total, undoing the
     live-FX revaluation of the phantom balance. Idempotent: no-op when the pool is
     already ~0. Assumes no real foreign cash is held. Returns rules created."""
-    from calculations import get_cash_by_account_currency
+    from calculations import get_cash_by_account_currency, get_fx_rate
     pools = get_cash_by_account_currency().get(account, {})
     today = date.today()
     made = 0
@@ -66,6 +66,18 @@ def reconcile_account_fx(account):
         amt = round(abs(native), 2)
         if cad_equiv < 0.005 or amt < 0.005:
             continue
+        # The two legs imply a CAD-per-foreign rate. If it's far from the market
+        # rate, the account's foreign rows are inconsistent (e.g. a duplicated
+        # import, or a row whose CAD amount was stored in USD) and an exchange
+        # booked now would silently move CAD-equivalent cash. Refuse instead.
+        if ccy == 'USD':
+            fx = get_fx_rate() or 0
+            implied = cad_equiv / amt
+            if fx and not (0.8 * fx <= implied <= 1.25 * fx):
+                raise ValueError(
+                    f'{account}: reconciling {amt:,.2f} {ccy} against {cad_equiv:,.2f} CAD '
+                    f'implies {implied:.4f} CAD/{ccy} vs market {fx:.4f}. Check this '
+                    f"account's {ccy} transactions for duplicates or bad amounts first.")
         if native < 0:   # short foreign cash → convert CAD into it
             add_exchange(account, today, 'CAD', cad_equiv, ccy, amt,
                          notes=f'FX reconcile: CAD→{ccy} (funding of {ccy} purchases)')

@@ -836,6 +836,8 @@ def import_upload():
         msg = f"Imported {r['imported']} transaction(s)"
         if r['skipped']:
             msg += f", skipped {r['skipped']} duplicate(s)"
+        if r.get('cancelled'):
+            msg += f", removed {r['cancelled']} trade(s) the broker cancelled"
         if r['accounts']:
             msg += f" · {', '.join(r['accounts'])}"
         if r['date_min'] and r['date_max']:
