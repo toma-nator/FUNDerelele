@@ -42,6 +42,7 @@ def run_migrations():
         _add_col('watchlist', 'added_price', 'FLOAT')
         _add_col('watchlist', 'target_type', "VARCHAR(10) DEFAULT 'below'")
         _add_col('gics', 'institution', 'VARCHAR(100)')
+        _add_col('gics', 'maturity_value', 'FLOAT')
         _add_col('transactions', 'subtype', 'VARCHAR(50) DEFAULT ""')
         _add_col('transactions', 'import_batch', 'VARCHAR(40)')
         _add_col('transactions', 'recurring_id', 'INTEGER')
@@ -1402,6 +1403,10 @@ def gics_add():
         start = datetime.strptime(request.form['start_date'], '%Y-%m-%d').date()
         maturity = datetime.strptime(request.form['maturity_date'], '%Y-%m-%d').date()
         account = request.form.get('account', '').strip()
+        rate_raw = request.form.get('rate', '').strip()
+        mat_raw = request.form.get('maturity_value', '').strip()
+        if not rate_raw and not mat_raw:
+            raise ValueError('Enter a rate or the value at maturity.')
         # Create the account on first use so GICs can go to a new custom account.
         if account and not Account.query.filter_by(name=account).first():
             db.session.add(Account(name=account, type='Non-Reg', cash_balance=0))
@@ -1410,7 +1415,8 @@ def gics_add():
             institution=request.form.get('institution', '').strip(),
             account=account,
             principal=float(request.form['principal']),
-            rate=float(request.form['rate']),
+            rate=float(rate_raw) if rate_raw else 0.0,
+            maturity_value=float(mat_raw) if mat_raw else None,
             compounding=request.form.get('compounding', 'Annual'),
             start_date=start,
             maturity_date=maturity,

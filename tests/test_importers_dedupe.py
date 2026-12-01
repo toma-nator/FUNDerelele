@@ -154,6 +154,44 @@ def test_spelled_month_dates_parse():
     _run(body)
 
 
+def test_txpddv_distribution_imports_as_dividend():
+    def body():
+        csv = HEADER + '05-Apr-30,05-Apr-30,ACME BOND ETF,TXPDDV,85,,,5.66\n'
+        assert _imp(csv)['imported'] == 1
+        (d,) = Transaction.query.filter_by(type='Dividend').all()
+        assert round(d.net_cad, 2) == 5.66
+    _run(body)
+
+
+def test_us_dividend_paid_in_cad_lands_in_cad_cash():
+    def body():
+        import calculations as calc
+        csv = HEADER + (
+            '30-Apr-30,30-Apr-30,GLOBEX CORP,DIV,10,,,14.00\n'
+            '30-Apr-30,30-Apr-30,GLOBEX CORP CONVERT TO CAD @  1.40000,WHTX02,10,,,-2.10\n'
+        )
+        _imp(csv)
+        pools = calc.get_cash_by_account_currency()[ACCT]
+        assert pools == {'CAD': 11.90}                 # no phantom USD pool
+    _run(body)
+
+
+def test_symbol_column_defers_to_user_ticker_map():
+    def body():
+        db.session.add(TickerMap(description='ACME WIDGETS INC', ticker='ACME.NE'))
+        db.session.commit()
+        hdr = (f'As of Date,2030-04-06 10:00\nAccount,{ACCT}\n\n'
+               'Trade Date,Settle Date,Description,Symbol,Action,Quantity,Price,Commission,Net Amount,Security Type,Currency\n')
+        csv = hdr + (
+            '06 Apr 2030,07 Apr 2030,ACME WIDGETS INC CDR C$HDG AB-100009,ACME,BUY,10,50.00,-9.99,-509.99,STOCK,CAD,\n'
+            '06 Apr 2030,07 Apr 2030,GLOBEX CORP CD-100010,GBX,BUY,5,20.00,-9.99,-109.99,STOCK,CAD,\n'
+        )
+        _imp(csv)
+        tickers = {t.ticker for t in Transaction.query.filter_by(type='Buy').all()}
+        assert tickers == {'ACME.NE', 'GBX'}   # mapped description wins; else Symbol
+    _run(body)
+
+
 def test_fx_reconcile_refuses_inconsistent_rates():
     from currency import reconcile_account_fx
 

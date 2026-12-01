@@ -62,6 +62,9 @@ class GIC(db.Model):
     start_date = db.Column(db.Date)
     maturity_date = db.Column(db.Date)
     compounding = db.Column(db.String(20), default='Annual')
+    # Optional value at maturity from the bank's GIC summary. When set it is the
+    # maturity value, and the current value follows the rate that lands on it.
+    maturity_value = db.Column(db.Float)
 
 
 class WatchlistItem(db.Model):

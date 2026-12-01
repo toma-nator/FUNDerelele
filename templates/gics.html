@@ -82,8 +82,12 @@
           <input class="form-input mono" name="principal" type="number" step="0.01" required placeholder="5000.00">
         </div>
         <div class="form-group">
-          <label>Rate % *</label>
-          <input class="form-input mono" name="rate" type="number" step="0.001" required placeholder="4.500">
+          <label>Rate %</label>
+          <input class="form-input mono" name="rate" type="number" step="0.001" placeholder="4.500">
+        </div>
+        <div class="form-group">
+          <label title="From your bank's GIC summary. When filled, the GIC is valued to land exactly on it; the rate can be left blank.">Value at Maturity</label>
+          <input class="form-input mono" name="maturity_value" type="number" step="0.01" placeholder="optional">
         </div>
         <div class="form-group">
           <label>Compounding</label>
@@ -145,7 +149,7 @@
           <td style="font-size:.82rem">{{ g.name or '—' }}</td>
           <td class="text-dim" style="font-size:.78rem">{{ g.institution or '—' }}</td>
           <td><span class="acct-badge acct-{{ g.account | lower | replace(' ', '-') | replace('(','') | replace(')','') }}">{{ g.account }}</span></td>
-          <td class="r mono text-green">{{ '%.3f' % g.rate }}%</td>
+          <td class="r mono text-green"{% if g.rate_implied %} title="Implied by the value at maturity you entered"{% endif %}>{% if g.rate_implied %}≈{% endif %}{{ '%.3f' % g.rate }}%</td>
           <td class="text-dim" style="font-size:.78rem">{{ g.compounding }}</td>
           <td class="r mono">{{ g.principal | cad }}</td>
           <td class="r mono">{{ g.current_value | cad }}</td>

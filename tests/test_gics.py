@@ -61,6 +61,32 @@ def _run(fn):
 
 
 # ── cash adjustment ──────────────────────────────────────────────────────────
+def test_gic_value_matches_bank_convention_to_the_cent():
+    # Daily interest on actual days / 365, compounded (and rounded) each
+    # anniversary — 2019-20 is a 366-day year. Synthetic numbers.
+    g = GIC(principal=10000.0, rate=4.0, start_date=date(2019, 3, 1),
+            maturity_date=date(2024, 3, 1), compounding='Annual')
+    cur, mat = calc.gic_value(g, date(2021, 9, 1))
+    assert mat == 12169.09
+    assert calc.gic_value(g, date(2020, 3, 1))[0] == 10401.10
+    assert cur == 11035.26                     # 10,817.14 + 184 days accrued
+    assert calc.gic_value(g, date(2030, 1, 1))[0] == 12169.09   # capped at maturity
+
+
+def test_entered_maturity_value_is_used_exactly():
+    # Market-linked style: no rate, just the bank's figure at maturity.
+    g = GIC(principal=5000.0, rate=0.0, maturity_value=5831.39, start_date=date(2021, 7, 23),
+            maturity_date=date(2023, 7, 23), compounding='Annual')
+    cur, mat = calc.gic_value(g, date(2022, 7, 23))
+    assert mat == 5831.39
+    assert calc.gic_value(g, date(2024, 1, 1))[0] == 5831.39
+    assert 5000 < cur < 5831.39
+    assert abs(calc.gic_effective_rate(g) - 0.0799) < 0.0005   # ≈ 7.99%/yr compounded
+    # With a stated rate too, the entered value still wins at maturity.
+    g.rate = 4.0
+    assert calc.gic_value(g)[1] == 5831.39
+
+
 def test_active_gic_locks_principal_out_of_cash():
     def body():
         _seed_gic(start=ACTIVE_START, maturity=ACTIVE_MAT)

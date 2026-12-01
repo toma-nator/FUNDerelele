@@ -208,16 +208,45 @@ def _td_ticker_from_desc(desc):
     a user-defined mapping. Returns the mapped ticker if found, otherwise the
     cleaned description (which will show as unmapped on the Import page).
     """
-    from models import TickerMap
+    mapping = _td_desc_mapping(desc)
+    return mapping or _td_clean_desc(desc)
+
+
+def _td_clean_desc(desc):
+    """Strip FX notes, CDR suffixes and order refs from a TD description."""
     d = desc.strip().strip('"')
     d = re.sub(r'\s+CONV(?:ERT)?\s+TO\s+CAD\s+@.*', '', d, flags=re.IGNORECASE)
     d = re.sub(r'\s+CDR\s+C\$HDG', '', d, flags=re.IGNORECASE)
     d = re.sub(r'\s+[A-Z]{2}-\d+\s*$', '', d)
     d = re.sub(r'-NEW\s*$', '', d, flags=re.IGNORECASE)
-    cleaned = d.strip().upper()[:40] or 'UNKNOWN'
+    return d.strip().upper()[:40] or 'UNKNOWN'
 
-    mapping = TickerMap.query.get(cleaned)
-    return mapping.ticker if mapping else cleaned
+
+def _td_desc_mapping(desc):
+    """The user's TickerMap symbol for a TD description, or None if unmapped."""
+    from models import TickerMap
+    mapping = TickerMap.query.get(_td_clean_desc(desc))
+    return mapping.ticker if mapping else None
+
+
+def _td_cash_currency(row):
+    """Currency a TD cash event (dividend, withholding, their cancellations) was
+    credited in: the row's own settlement currency, CAD unless TD says otherwise.
+    Not the security's trading currency: in a CAD account TD converts a US
+    dividend to CAD ("CONVERT TO CAD @ …"), so its Net Amount is CAD cash. Storing
+    it as USD made the per-currency pools show phantom USD cash."""
+    return (row.get('Currency', '') or 'CAD').strip().upper() or 'CAD'
+
+
+def _td_resolve_ticker(row):
+    """Ticker for a TD row. A user TickerMap on the description wins: TD's Symbol
+    column is the bare exchange code (e.g. a Canadian CDR or TSX ETF listed without
+    its .NE/.TO suffix), which would otherwise land as the wrong listing and miss the rows
+    already stored under the mapped symbol. Symbol is the fallback, then the
+    cleaned description (shown as unmapped on the Import page)."""
+    desc = row.get('Description', '') or ''
+    symbol = (row.get('Symbol', '') or '').strip().upper()
+    return _td_desc_mapping(desc) or symbol or _td_clean_desc(desc)
 
 
 class _Dedup:
@@ -376,6 +405,7 @@ def _import_td(rows, account_name=None, account_override=None):
         'sell': 'Sell',
         'div': 'Dividend',
         'dividend': 'Dividend',
+        'txpddv': 'Dividend',  # ETF/fund distribution ("taxable paid dividend")
         'split': 'Split',    # SPLIT adds new shares; CXLSPL subtracts (temp-ticker reversal)
         'cxlspl': 'Split',
         'whtx02': 'WithholdingTax',
@@ -506,7 +536,7 @@ def _import_td(rows, account_name=None, account_override=None):
                 if amount == 0:
                     continue
                 desc = (row.get('Description', '') or '').strip()
-                ticker = (row.get('Symbol', '') or '').strip().upper() or _td_ticker_from_desc(desc)
+                ticker = _td_resolve_ticker(row)
                 if not ticker or ticker == 'UNKNOWN':
                     continue
                 currency = _security_currency(ticker, (row.get('Currency', 'CAD') or 'CAD').strip().upper() or 'CAD')
@@ -522,7 +552,7 @@ def _import_td(rows, account_name=None, account_override=None):
                     continue
                 db.session.add(Transaction(
                     date=txn_date, ticker=ticker, account=default_account,
-                    type=rtype, qty=qty, price=0, currency=currency,
+                    type=rtype, qty=qty, price=0, currency=_td_cash_currency(row),
                     amount_native=amount, amount_cad=amt_cad, fees_cad=0, net_cad=ncad,
                 ))
                 count += 1
@@ -565,9 +595,7 @@ def _import_td(rows, account_name=None, account_override=None):
             continue
 
         # Ticker: use Symbol column if present, otherwise extract from Description
-        ticker = (row.get('Symbol', '') or '').strip().upper()
-        if not ticker:
-            ticker = _td_ticker_from_desc(desc)
+        ticker = _td_resolve_ticker(row)
         if not ticker or ticker == 'UNKNOWN':
             continue
 
@@ -607,7 +635,7 @@ def _import_td(rows, account_name=None, account_override=None):
                     continue
                 db.session.add(Transaction(
                     date=txn_date, ticker=ticker, account=default_account,
-                    type='Dividend', qty=qty, price=0, currency=currency,
+                    type='Dividend', qty=qty, price=0, currency=_td_cash_currency(row),
                     amount_native=amount, amount_cad=amount, fees_cad=0, net_cad=amount,
                 ))
                 count += 1
@@ -625,7 +653,7 @@ def _import_td(rows, account_name=None, account_override=None):
                     continue
                 db.session.add(Transaction(
                     date=txn_date, ticker=ticker, account=default_account,
-                    type='WithholdingTax', qty=qty, price=0, currency=currency,
+                    type='WithholdingTax', qty=qty, price=0, currency=_td_cash_currency(row),
                     amount_native=amount, amount_cad=amount, fees_cad=0, net_cad=-amount,
                 ))
                 count += 1

@@ -990,26 +990,67 @@ def get_dividend_stats(scope='portfolio'):
 _GIC_COMP_PERIODS = {'Monthly': 12, 'Quarterly': 4, 'Semi-Annual': 2, 'Annual': 1}
 
 
+def _add_months(d, months):
+    """Same day-of-month `months` later, clamped to the month's last day."""
+    import calendar
+    y, m = divmod(d.month - 1 + months, 12)
+    y, m = d.year + y, m + 1
+    return d.replace(year=y, month=m, day=min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def _gic_balance(principal, rate, start, end, n):
+    """Balance at `end` the way Canadian banks book a GIC: interest calculated
+    daily (actual days / 365, simple within a period) and compounded on each
+    period anniversary from the start date, rounded to the cent when credited.
+    n = compounding periods per year; 0 = simple interest, never compounded."""
+    if n <= 0:
+        return round(principal * (1 + rate * (end - start).days / 365), 2)
+    step = 12 // n
+    bal, k, period_start = principal, 1, start
+    while True:
+        period_end = _add_months(start, step * k)
+        if period_end > end:
+            break
+        bal = round(bal + bal * rate * (period_end - period_start).days / 365, 2)
+        period_start, k = period_end, k + 1
+    return round(bal + bal * rate * (end - period_start).days / 365, 2)  # accrued, not yet credited
+
+
 def gic_value(g, as_of=None):
     """Value of a single GIC as of a date: (current_value, value_at_maturity).
-    Grows the principal at its (compounded or simple) rate over elapsed/total time."""
+    Uses the bank convention in _gic_balance, so maturity values match the
+    institution's to the cent (e.g. daily interest, compounded annually)."""
     from datetime import date
     today = as_of or date.today()
     if not g.start_date or not g.maturity_date:
         return g.principal or 0.0, g.principal or 0.0
-    days_total = max(1, (g.maturity_date - g.start_date).days)
-    days_elapsed = max(0, min(days_total, (today - g.start_date).days))
-    rate = (g.rate or 0) / 100
-    years_total = days_total / 365
-    years_elapsed = days_elapsed / 365
+    principal = g.principal or 0.0
     n = _GIC_COMP_PERIODS.get(g.compounding, 0)
-    if n > 0:
-        value_at_maturity = g.principal * (1 + rate / n) ** (n * years_total)
-        current_value = g.principal * (1 + rate / n) ** (n * years_elapsed)
-    else:  # simple interest
-        value_at_maturity = g.principal * (1 + rate * years_total)
-        current_value = g.principal * (1 + rate * years_elapsed)
-    return current_value, value_at_maturity
+    target = getattr(g, 'maturity_value', None)
+    rate = gic_effective_rate(g) if target else (g.rate or 0) / 100
+    current = min(max(today, g.start_date), g.maturity_date)
+    at_maturity = target if target else _gic_balance(principal, rate, g.start_date, g.maturity_date, n)
+    if current >= g.maturity_date:
+        return at_maturity, at_maturity
+    return _gic_balance(principal, rate, g.start_date, current, n), at_maturity
+
+
+def gic_effective_rate(g):
+    """Annual rate (as a fraction) under the GIC's compounding that grows the
+    principal to its entered value at maturity — or the stated rate if none is
+    entered. Solved by bisection; the balance is monotonic in the rate."""
+    target = getattr(g, 'maturity_value', None)
+    if not target or not g.start_date or not g.maturity_date or not g.principal:
+        return (g.rate or 0) / 100
+    n = _GIC_COMP_PERIODS.get(g.compounding, 0)
+    lo, hi = -0.5, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if _gic_balance(g.principal, mid, g.start_date, g.maturity_date, n) < target:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
 
 
 def get_gic_value_by_account(as_of=None):
@@ -1088,7 +1129,9 @@ def get_gic_stats(account_filter=None, show_matured=False):
             'institution': g.institution or '',
             'account': g.account or '',
             'principal': g.principal,
-            'rate': g.rate or 0,
+            # With only a maturity value entered, show the rate it implies.
+            'rate': g.rate or gic_effective_rate(g) * 100,
+            'rate_implied': not g.rate and bool(g.maturity_value),
             'compounding': g.compounding,
             'start_date': g.start_date,
             'maturity_date': g.maturity_date,
